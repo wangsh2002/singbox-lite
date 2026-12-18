@@ -9,7 +9,7 @@
   - 移除所有脚本运行日志、定时日志清理任务与永久 `.bak_dns_*` 备份文件。
   - 内置可选菜单 `[13] 系统低空间/无日志优化`：一眼查看磁盘、`/var/log` Top 5 大文件与日志/网络状态；支持将 `systemd-journald` 切换为纯内存 `4MB` 上限（`Storage=volatile`）、可选停用/恢复 `rsyslog` 与 `apt-daily` 后台更新定时器（防夜间 OOM 及 apt 缓存回涨）、清理 `/var/log` 历史日志（含可选移除 `/var/log/btmp` 阻断 SSH 爆破写盘）、以及 KVM 下的 BBR + 低内存 TCP 缓冲调优。
 - **深度低内存与低空间优化**：
-  - 自动识别物理内存及 cgroup v1/v2 容器内存上限，同时注入 `GOMEMLIMIT`、`GOGC` 与 `GOMAXPROCS`（例如 128MB 档为 `40MiB` + `GOGC=20` + `GOMAXPROCS=1`，64MB 档低至 `24MiB`）。
+  - 自动识别物理内存及 cgroup v1/v2 容器内存上限，协同注入 `GOMEMLIMIT`、`GOGC`、`GOMAXPROCS` 与 `OOMScoreAdjust=500`（靠 `GOMEMLIMIT` 控内存、不过度压低 `GOGC` 避免 Swap/GC 抖动卡死，内存极限时优先重启 `sing-box` 保住容器与 SSH）。
   - **免 `yq`、免 `wget`**：使用已安装的 `jq` 维护 `clash.json` 并原生渲染标准缩进 `clash.yaml`，直接省掉 ~11MB 的 `yq` 二进制和额外下载源；所有网络下载统一用 `curl`（带超时与自动重试）。
   - 核心升级前自动预检剩余磁盘空间，并使用同目录硬链接回滚（0 字节额外磁盘与页缓存开销）。
   - 所有环境安装依赖均启用 `--no-install-recommends`，低内存（≤256MB）自动逐包安装避免 OOM，安装完成后立即清理 `apt`/`yum`/`dnf` 缓存。
@@ -103,10 +103,10 @@ ssh root@你的小鸡 "sb proxies" > proxies.yaml
 
 | 机器可用内存 | `GOMEMLIMIT` | `GOGC` | `GOMAXPROCS` | 包安装策略 |
 | --- | --- | --- | --- | --- |
-| ≤ 128 MB | `总内存 × 5/16`（最低 `24MiB`，128MB 档 `40MiB`） | `20` | `1` | 逐包安装 + `--no-install-recommends` + 立即清缓存 |
-| 129 – 256 MB | `总内存 × 45%` | `30` | `2` | 逐包安装 + `--no-install-recommends` + 立即清缓存 |
-| 257 – 512 MB | `总内存 × 60%` | `50` | 默认 | `--no-install-recommends` + 立即清缓存 |
-| > 512 MB | `总内存 × 75%` | `75` | 默认 | `--no-install-recommends` + 立即清缓存 |
+| ≤ 128 MB | `总内存 × 5/16`（最低 `24MiB`，100MB 档 `31MiB`） | `80` | `2` | 逐包安装 + `--no-install-recommends` + 立即清缓存 |
+| 129 – 256 MB | `总内存 × 45%` | `80` | `2` | 逐包安装 + `--no-install-recommends` + 立即清缓存 |
+| 257 – 512 MB | `总内存 × 60%` | `90` | 默认 | `--no-install-recommends` + 立即清缓存 |
+| > 512 MB | `总内存 × 75%` | `100` | 默认 | `--no-install-recommends` + 立即清缓存 |
 
 ---
 

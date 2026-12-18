@@ -6,7 +6,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin${PATH:
 umask 077
 
 # 基础路径定义
-export SCRIPT_VERSION="38"
+export SCRIPT_VERSION="39"
 export DEFAULT_SNI="www.analog.com"
 export WS_EARLY_DATA_SIZE="2560"
 export WS_EARLY_DATA_HEADER="Sec-WebSocket-Protocol"
@@ -537,6 +537,7 @@ _manage_service() {
                     fi
                     echo $! > "$PID_FILE"
                     chmod 600 "$PID_FILE" 2>/dev/null || true
+                    [ -w "/proc/$!/oom_score_adj" ] && printf '500\n' > "/proc/$!/oom_score_adj" 2>/dev/null || true
                     sleep 1
                     if ! _is_pid_file_running_cmd "$PID_FILE" "$SINGBOX_BIN"; then
                         _error "sing-box 启动后立即退出，请运行「检查配置文件」排查。"
@@ -1252,23 +1253,45 @@ _get_mem_limit() {
     echo "$limit"
 }
 
-# Go GC 回收积极度（低内存环境降低 GOGC 抑制峰值 RSS，防止 OOM）
+# Go GC 回收积极度：已配置 GOMEMLIMIT 兜底控内存，GOGC 不宜过低（如 20），
+# 否则低内存/带 Swap 容器会陷入高频 GC 扫描与换入换出死循环，导致 CPU 100% 或整机假死。
 _get_gogc() {
     local total_mem_mb
     total_mem_mb=$(_get_total_mem_mb)
-    if [ "$total_mem_mb" -le 128 ]; then
-        echo "20"
-    elif [ "$total_mem_mb" -le 256 ]; then
-        echo "30"
+    if [ "$total_mem_mb" -le 256 ]; then
+        echo "80"
     elif [ "$total_mem_mb" -le 512 ]; then
-        echo "50"
+        echo "90"
     else
-        echo "75"
+        echo "100"
     fi
 }
 
-# 从 /proc/meminfo 计算当前已用内存 MB（100% 兼容 Alpine BusyBox 与 Debian/Ubuntu）
+# 获取当前已用内存 MB（容器内优先读 cgroup v2/v1 实际用量，避免显示宿主机 /proc/meminfo）
 _get_mem_used_mb() {
+    local val=""
+    if [ -r /sys/fs/cgroup/memory.max ] && [ -r /sys/fs/cgroup/memory.current ]; then
+        local max_v
+        max_v=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
+        if [[ "$max_v" =~ ^[0-9]+$ ]] && [ "$max_v" -lt 9223372036854771712 ] 2>/dev/null; then
+            val=$(cat /sys/fs/cgroup/memory.current 2>/dev/null)
+            if [[ "$val" =~ ^[0-9]+$ ]]; then
+                echo $((val / 1024 / 1024))
+                return 0
+            fi
+        fi
+    elif [ -r /sys/fs/cgroup/memory/memory.limit_in_bytes ] && [ -r /sys/fs/cgroup/memory/memory.usage_in_bytes ]; then
+        local max_v
+        max_v=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null)
+        if [[ "$max_v" =~ ^[0-9]+$ ]] && [ "$max_v" -lt 9223372036854771712 ] 2>/dev/null; then
+            val=$(cat /sys/fs/cgroup/memory/memory.usage_in_bytes 2>/dev/null)
+            if [[ "$val" =~ ^[0-9]+$ ]]; then
+                echo $((val / 1024 / 1024))
+                return 0
+            fi
+        fi
+    fi
+
     awk '
         /^MemTotal:/ { t=$2 }
         /^MemAvailable:/ { a=$2; has_a=1 }
@@ -1285,13 +1308,11 @@ _get_mem_used_mb() {
     ' /proc/meminfo 2>/dev/null || echo "?"
 }
 
-# 低内存多核小鸡限制 GOMAXPROCS，减少 Go 运行时 per-P 内存缓存与 GC 并发开销
+# 低内存多核小鸡限制 GOMAXPROCS 为 2（避免锁死为 1 导致 GC 与转发争抢单核卡顿）
 _get_gomaxprocs() {
     local total_mem_mb
     total_mem_mb=$(_get_total_mem_mb)
-    if [ "$total_mem_mb" -le 128 ]; then
-        echo "1"
-    elif [ "$total_mem_mb" -le 256 ]; then
+    if [ "$total_mem_mb" -le 256 ]; then
         echo "2"
     else
         echo ""
@@ -2055,6 +2076,7 @@ Environment="GOGC=${gogc}"${maxprocs_line}
 ExecStart=${SINGBOX_BIN} run -c ${CONFIG_FILE}
 StandardOutput=null
 StandardError=null
+OOMScoreAdjust=500
 Restart=on-failure
 RestartSec=3s
 LimitNOFILE=65535
@@ -2090,6 +2112,13 @@ error_log="/dev/null"
 
 start_pre() {
     checkpath -d -m 0700 ${RUNTIME_DIR}
+}
+
+start_post() {
+    # 提高 sing-box 的 OOM 优先级，内存顶满时优先重启 sing-box 而不卡死 sshd/容器
+    local p=""
+    [ -r "${PID_FILE}" ] && p=$(cat "${PID_FILE}" 2>/dev/null)
+    [ -n "$p" ] && [ -w "/proc/${p}/oom_score_adj" ] && printf '500\n' > "/proc/${p}/oom_score_adj" 2>/dev/null || true
 }
 
 depend() {
@@ -6911,12 +6940,12 @@ EOF
                 systemctl daemon-reload
                 systemctl enable --now sing-box-restart.timer
             elif [ "$INIT_SYSTEM" == "openrc" ]; then
-                # OpenRC 调度服务方案（零日志）
+                # OpenRC 调度服务方案（使用 /bin/sh 极省内存，仅约 0.4MB，零日志）
                 cat > /usr/local/bin/sb-timer.sh <<EOF
-#!/bin/bash
+#!/bin/sh
 TARGET_TIME="\$1"
 while true; do
-    [ "\$(date +%H:%M)" == "\$TARGET_TIME" ] && rc-service sing-box restart >/dev/null 2>&1 && sleep 61
+    [ "\$(date +%H:%M)" = "\$TARGET_TIME" ] && rc-service sing-box restart >/dev/null 2>&1 && sleep 61
     sleep 30
 done
 EOF
@@ -7525,13 +7554,17 @@ main() {
             if ! grep -q "GOGC=" "$SERVICE_FILE" 2>/dev/null; then
                 need_update=true
             fi
+            if grep -qE 'GOGC="?20"?|GOGC="?30"?|GOMAXPROCS="?1"?' "$SERVICE_FILE" 2>/dev/null; then
+                _warn "检测到旧版过激 GC/单核参数，正在升级为防卡死低内存配置..."
+                need_update=true
+            fi
             if [ -n "$(_get_gomaxprocs)" ] && ! grep -q "GOMAXPROCS=" "$SERVICE_FILE" 2>/dev/null; then
                 need_update=true
             fi
-            if [ "$INIT_SYSTEM" == "systemd" ] && ! grep -q "StandardOutput=null" "$SERVICE_FILE" 2>/dev/null; then
+            if [ "$INIT_SYSTEM" == "systemd" ] && { ! grep -q "StandardOutput=null" "$SERVICE_FILE" 2>/dev/null || ! grep -q "OOMScoreAdjust=" "$SERVICE_FILE" 2>/dev/null; }; then
                 need_update=true
             fi
-            if [ "$INIT_SYSTEM" == "openrc" ] && { ! grep -q "supervisor=" "$SERVICE_FILE" 2>/dev/null || ! grep -Fq 'output_log="/dev/null"' "$SERVICE_FILE" 2>/dev/null || ! grep -Fq "pidfile=\"${PID_FILE}\"" "$SERVICE_FILE" 2>/dev/null; }; then
+            if [ "$INIT_SYSTEM" == "openrc" ] && { ! grep -q "supervisor=" "$SERVICE_FILE" 2>/dev/null || ! grep -Fq 'output_log="/dev/null"' "$SERVICE_FILE" 2>/dev/null || ! grep -Fq "pidfile=\"${PID_FILE}\"" "$SERVICE_FILE" 2>/dev/null || ! grep -q "oom_score_adj" "$SERVICE_FILE" 2>/dev/null; }; then
                 need_update=true
             fi
             if [ "$need_update" = true ]; then
